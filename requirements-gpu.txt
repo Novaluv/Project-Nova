@@ -1,0 +1,5 @@
+# Install a compatible PyTorch build first. See AMD_TRAINING.md.
+# DirectML uses a separate environment and requirements-directml.txt.
+transformers>=4.55.5,<5
+peft>=0.12,<1
+accelerate>=0.33

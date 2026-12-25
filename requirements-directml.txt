@@ -1,0 +1,6 @@
+# Experimental Windows environment. Install separately from CUDA/ROCm environments.
+torch-directml==0.2.5.dev240914
+numpy<2
+transformers>=4.44,<4.50
+peft>=0.12,<0.15
+accelerate>=0.33,<1.3

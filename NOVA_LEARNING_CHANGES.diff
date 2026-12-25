@@ -1,0 +1,1064 @@
+--- a/eval_suite.py
++++ b/eval_suite.py
+@@ -0,0 +1,119 @@
++"""Fixed, lightweight Luau evaluation and checkpoint quality gate.
++
++Checks are heuristic and do not execute Roblox code.
++"""
++from dataclasses import asdict, dataclass, field
++from datetime import datetime, timezone
++import json
++from pathlib import Path
++import os
++from typing import Callable
++
++from luau_check import check
++from storage import data_dir
++
++
++@dataclass(frozen=True)
++class LuauTestCase:
++    case_id: str
++    topic: str
++    prompt: str
++    required_tokens: tuple[str, ...]
++    forbidden_tokens: tuple[str, ...] = ()
++
++
++@dataclass
++class EvalReport:
++    version_tag: str
++    timestamp: str
++    overall_pass_rate: float
++    by_topic: dict[str, float]
++    failures: list[dict] = field(default_factory=list)
++
++
++DEFAULT_LUAU_TESTS = (
++    LuauTestCase('module', 'luau_patterns', 'Write a strict Luau module with a constructor.', ('--!strict', 'return', '.new')),
++    LuauTestCase('timer', 'luau_patterns', 'Write a Luau countdown timer using task.wait.', ('task.wait', 'function')),
++    LuauTestCase('cleanup', 'advanced_debugging', 'Write a Luau module that disconnects a stored event connection on cleanup.', ('Disconnect', 'function')),
++    LuauTestCase('ui', 'ui', 'Write a LocalScript that updates a TextLabel when a button is clicked.', ('Text', 'Connect')),
++    LuauTestCase('animation', 'animation', 'Write a Luau function that plays an animation track.', ('Play', 'function')),
++    LuauTestCase('particles', 'vfx', 'Write a Luau function that emits particles from a ParticleEmitter.', ('Emit', 'function')),
++)
++
++
++def score_snippet(code: str, case: LuauTestCase) -> tuple[bool, list[str]]:
++    if not isinstance(code, str) or not code.strip():
++        return False, ['empty_output']
++    reasons = ['missing:' + t for t in case.required_tokens if t.lower() not in code.lower()]
++    reasons += ['forbidden:' + t for t in case.forbidden_tokens if t.lower() in code.lower()]
++    reasons.extend('luau:' + str(issue) for issue in check(code))
++    return not reasons, reasons
++
++
++def run_eval_suite(generate_fn: Callable[[str], str], version_tag: str,
++                   tests=DEFAULT_LUAU_TESTS, history_path: Path | None = None) -> EvalReport:
++    tests = tuple(tests)
++    if not tests:
++        raise ValueError('Evaluation requires at least one test.')
++    totals, passes, failures = {}, {}, []
++    for case in tests:
++        totals[case.topic] = totals.get(case.topic, 0) + 1
++        try:
++            passed, reasons = score_snippet(generate_fn(case.prompt), case)
++        except Exception as exc:
++            passed, reasons = False, ['generation_error:' + type(exc).__name__]
++        if passed:
++            passes[case.topic] = passes.get(case.topic, 0) + 1
++        else:
++            failures.append({'case_id': case.case_id, 'topic': case.topic, 'reasons': reasons})
++    report = EvalReport(version_tag, datetime.now(timezone.utc).isoformat(),
++                        round(sum(passes.values()) / len(tests), 4),
++                        {k: round(passes.get(k, 0) / v, 4) for k, v in totals.items()}, failures)
++    if history_path is not None:
++        path = Path(history_path)
++        path.parent.mkdir(parents=True, exist_ok=True)
++        with path.open('a', encoding='utf-8') as out:
++            out.write(json.dumps(asdict(report)) + '\n')
++    return report
++
++
++def should_rollback(candidate: EvalReport, baseline: EvalReport | None,
++                    max_regression: float = 0.0) -> tuple[bool, str]:
++    if max_regression < 0:
++        raise ValueError('max_regression must be nonnegative.')
++    if candidate.overall_pass_rate == 0:
++        return True, 'no_passing_cases'
++    if baseline is None:
++        return False, 'no_baseline'
++    if candidate.overall_pass_rate + max_regression < baseline.overall_pass_rate:
++        return True, 'overall_regression'
++    for topic, rate in baseline.by_topic.items():
++        if candidate.by_topic.get(topic, 0.0) + max_regression < rate:
++            return True, 'topic_regression:' + topic
++    return False, 'accepted'
++
++
++def weak_topics(report: EvalReport, threshold: float = .7) -> list[str]:
++    return sorted(topic for topic, rate in report.by_topic.items() if rate < threshold)
++
++
++def load_history(path: Path | None = None) -> list[EvalReport]:
++    path = Path(path) if path is not None else data_dir() / 'eval_history.jsonl'
++    if not path.exists():
++        return []
++    return [EvalReport(**json.loads(line)) for line in path.read_text(encoding='utf-8').splitlines() if line.strip()]
++
++
++def queue_weak_topics(report, path=None):
++    """Record topics for later reading without starting a network request."""
++    path = Path(path) if path is not None else data_dir() / 'reading_queue.json'
++    path.parent.mkdir(parents=True, exist_ok=True)
++    rows = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
++    by_topic = {r['topic']: r for r in rows}
++    for topic in weak_topics(report):
++        by_topic[topic] = {'topic': topic, 'status': 'pending', 'version': report.version_tag,
++                           'pass_rate': report.by_topic[topic], 'updated': report.timestamp}
++    tmp = path.with_suffix('.tmp')
++    tmp.write_text(json.dumps(list(by_topic.values()), indent=2), encoding='utf-8')
++    os.replace(tmp, path)
++    return weak_topics(report)
+--- a/retriever_freshness.py
++++ b/retriever_freshness.py
+@@ -0,0 +1,103 @@
++"""Rank cached reference chunks by relevance, provenance and age."""
++from collections import Counter
++from dataclasses import dataclass, fields
++from datetime import datetime, timezone
++import json
++import math
++from pathlib import Path
++import re
++from urllib.parse import urlparse
++
++from storage import data_dir
++
++TIER_WEIGHTS = {'official_docs': 1.35, 'repo': 1.15, 'other': 1.0, 'forum': .75}
++RELEASE = re.compile(r'\brelease\s+notes?\b', re.I)
++YEAR = re.compile(r'\b(20\d{2})\b')
++
++
++def infer_source_tier(url):
++    host = (urlparse(url).hostname or '').lower()
++    if host in ('create.roblox.com', 'luau.org', 'www.luau.org'):
++        return 'official_docs'
++    if host in ('github.com', 'raw.githubusercontent.com'):
++        return 'repo'
++    if host == 'devforum.roblox.com':
++        return 'forum'
++    return 'other'
++
++
++def is_possibly_stale_release_note(heading, text, now=None):
++    combined = heading + '\n' + text[:400]
++    if not RELEASE.search(combined):
++        return False
++    years = [int(y) for y in YEAR.findall(combined)]
++    year = (now or datetime.now(timezone.utc)).year
++    return bool(years and max(years) < year - 1)
++
++
++@dataclass
++class RetrievableChunk:
++    chunk_id: str
++    heading: str
++    text: str
++    url: str
++    license: str = 'unknown'
++    fetched_at: str = ''
++    source_tier: str = ''
++    stale_warning: bool = False
++
++
++def tokenize(text):
++    return re.findall(r'[a-z0-9_]+', text.lower())
++
++
++class BM25Index:
++    def __init__(self, chunks, k1=1.5, b=.75):
++        self.chunks = list(chunks)
++        self.k1, self.b = k1, b
++        self.tf = [Counter(tokenize(c.heading + ' ' + c.text)) for c in self.chunks]
++        self.lengths = [sum(t.values()) for t in self.tf]
++        self.avg = sum(self.lengths) / max(1, len(self.lengths)) or 1
++        self.df = Counter(term for counts in self.tf for term in counts)
++
++    def search(self, query, top_k=5):
++        terms = set(tokenize(query))
++        ranked = []
++        for c, counts, length in zip(self.chunks, self.tf, self.lengths):
++            score = 0.
++            for term in terms:
++                tf = counts[term]
++                if not tf:
++                    continue
++                idf = math.log(1 + (len(self.chunks) - self.df[term] + .5) / (self.df[term] + .5))
++                score += idf * tf * (self.k1 + 1) / (tf + self.k1 * (1 - self.b + self.b * length / self.avg))
++            if score:
++                tier = c.source_tier or infer_source_tier(c.url)
++                score *= TIER_WEIGHTS.get(tier, 1.)
++                if c.stale_warning:
++                    score *= .85
++                ranked.append((score, c))
++        return sorted(ranked, key=lambda x: x[0], reverse=True)[:max(0, top_k)]
++
++
++def load_chunks(path=None):
++    path = Path(path) if path is not None else data_dir() / 'web_chunks.jsonl'
++    if not path.exists():
++        return []
++    chunks = []
++    for number, line in enumerate(path.read_text(encoding='utf-8-sig').splitlines(), 1):
++        try:
++            row = json.loads(line)
++            heading, text, url = (str(row.get(k, '')) for k in ('heading', 'text', 'url'))
++            if not text.strip():
++                continue
++            chunks.append(RetrievableChunk(str(row.get('chunk_id') or row.get('digest') or number),
++                heading, text, url, str(row.get('license', 'unknown')), str(row.get('fetched_at', '')),
++                infer_source_tier(url), bool(row.get('stale_warning')) or is_possibly_stale_release_note(heading, text)))
++        except (ValueError, TypeError, AttributeError):
++            continue
++    return chunks
++
++
++def search_web_chunks(query, limit=5, path=None):
++    return BM25Index(load_chunks(path)).search(query, limit)
+--- a/learn_web.py
++++ b/learn_web.py
+@@ -0,0 +1,114 @@
++"""Import local or explicitly supplied reference text into Nova's lesson pools."""
++import argparse
++from dataclasses import asdict, dataclass, field
++from datetime import datetime, timezone
++import hashlib
++import json
++from pathlib import Path
++import re
++
++from luau_check import check
++from storage import data_dir
++
++
++@dataclass
++class CodeLesson:
++    prompt: str
++    code: str
++    heading: str
++    context: str
++    url: str
++    fetched_at: str
++    license: str
++    evidence_status: str = 'unverified'
++    digest: str = ''
++    quality_notes: list[str] = field(default_factory=list)
++
++
++def content_digest(text):
++    return hashlib.sha256(text.encode('utf-8')).hexdigest()
++
++
++def verify_luau_snippet(code):
++    issues = check(code)
++    # The local checker is heuristic. Passing it does not establish runtime behavior.
++    return not issues, 'unverified', [str(i) for i in issues]
++
++
++def learn_from_text(raw_text, url, license_name='unknown', force=False, documented=False):
++    root = data_dir()
++    digests_path = root / 'web_digests.json'
++    digests = json.loads(digests_path.read_text(encoding='utf-8')) if digests_path.exists() else {}
++    digest = content_digest(raw_text)
++    if not force and digests.get(url) == digest:
++        return {'status': 'unchanged', 'saved_lessons': 0, 'saved_chunks': 0}
++    now = datetime.now(timezone.utc).isoformat()
++    sections = re.split(r'(?m)(?=^#{1,4}\s+)', raw_text)
++    chunks, lessons = [], []
++    for section in sections:
++        section = section.strip()
++        if not section:
++            continue
++        match = re.match(r'^#{1,4}\s+([^\n]+)', section)
++        heading = match.group(1).strip() if match else 'Introduction'
++        body = section[match.end():] if match else section
++        fences = list(re.finditer(r'```(?:luau|lua)(?:[ \t][^\n]*)?\s*\n(.*?)```', body, re.I | re.S))
++        prose = re.sub(r'```.*?```', '', body, flags=re.S).strip()
++        if prose:
++            chunks.append({'heading': heading, 'text': prose, 'url': url, 'license': license_name,
++                           'fetched_at': now, 'digest': digest})
++        for fence in fences:
++            code = fence.group(1).strip()
++            ok, status, notes = verify_luau_snippet(code)
++            if ok:
++                lessons.append(asdict(CodeLesson('Write a Luau example for ' + heading + '.', code,
++                    heading, prose[:500], url, now, license_name,
++                    'documented' if documented else status, digest, notes)))
++    for name, rows in [('web_chunks.jsonl', chunks), ('web_lessons.jsonl', lessons)]:
++        with (root / name).open('a', encoding='utf-8') as out:
++            for row in rows:
++                out.write(json.dumps(row, ensure_ascii=False) + '\n')
++    digests[url] = digest
++    digests_path.write_text(json.dumps(digests, indent=2), encoding='utf-8')
++    return {'status': 'learned', 'saved_lessons': len(lessons), 'saved_chunks': len(chunks)}
++
++
++def load_web_pool(path=None):
++    from learning_state import quarantined_urls
++    blocked = quarantined_urls()
++    path = Path(path) if path is not None else data_dir() / 'web_lessons.jsonl'
++    if not path.exists():
++        return []
++    rows = []
++    for line in path.read_text(encoding='utf-8-sig').splitlines():
++        try:
++            row = json.loads(line)
++            if isinstance(row, dict) and row.get('url') not in blocked:
++                rows.append(row)
++        except ValueError:
++            continue
++    return rows
++
++
++def close_learning_loop(lessons, generate_fn, limit=20):
++    """Record static-check-passing practice as unverified; runtime tests are still needed."""
++    root = data_dir()
++    results = []
++    for lesson in list(lessons)[:max(0, limit)]:
++        code = generate_fn(lesson['prompt'])
++        ok, _, notes = verify_luau_snippet(code)
++        if ok:
++            results.append(dict(lesson, code=code, evidence_status='unverified', quality_notes=notes))
++    if results:
++        with (root / 'practice_attempts.jsonl').open('a', encoding='utf-8') as out:
++            for row in results:
++                out.write(json.dumps(row, ensure_ascii=False) + '\n')
++    return results
++
++
++if __name__ == '__main__':
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('file', type=Path, help='Local Markdown reference file')
++    parser.add_argument('--license', default='unknown')
++    args = parser.parse_args()
++    print(learn_from_text(args.file.read_text(encoding='utf-8-sig'), args.file.resolve().as_uri(), args.license))
+--- a/teach_nova.py
++++ b/teach_nova.py
+@@ -0,0 +1,52 @@
++"""Seed original local Luau examples. Repeated runs do not duplicate unchanged seeds."""
++from pathlib import Path
++from learn_web import learn_from_text
++
++SEEDS = {
++    'module': '''# Typed module constructor
++Create a table with an explicit configuration and constructor.
++```luau
++--!strict
++local Service = {}
++Service.__index = Service
++export type Config = { enabled: boolean }
++function Service.new(config: Config)
++    return setmetatable({ config = config }, Service)
++end
++return Service
++```
++''',
++    'tween': '''# Tween a part
++Return the playing tween so its caller can manage its lifetime.
++```luau
++local TweenService = game:GetService("TweenService")
++local function fade(part: BasePart, transparency: number)
++    local tween = TweenService:Create(part, TweenInfo.new(0.35), { Transparency = transparency })
++    tween:Play()
++    return tween
++end
++return fade
++```
++''',
++    'cleanup': '''# Connection cleanup
++Provide a cleanup function for stored connections.
++```luau
++local function cleanup(connections: { RBXScriptConnection })
++    for _, connection in connections do
++        connection:Disconnect()
++    end
++    table.clear(connections)
++end
++return cleanup
++```
++''',
++}
++
++
++def seed_builtin_lessons():
++    return [learn_from_text(text, 'local://nova-seed/' + name, 'local-authored')
++            for name, text in SEEDS.items()]
++
++
++if __name__ == '__main__':
++    print(seed_builtin_lessons())
+--- a/advanced_capabilities.py
++++ b/advanced_capabilities.py
+@@ -0,0 +1,59 @@
++"""Export a small local curriculum for review."""
++from dataclasses import asdict, dataclass
++from datetime import datetime, timezone
++import json
++import hashlib
++from pathlib import Path
++from storage import data_dir
++
++
++@dataclass
++class AdvancedLesson:
++    capability: str
++    topic: str
++    prompt: str
++    target: str
++    license: str = 'local-authored'
++    evidence_status: str = 'unverified'
++
++
++ADVANCED_CURRICULUM = [
++    AdvancedLesson('luau_patterns', 'state_machine', 'Write a Luau module with guarded state transitions.', '''--!strict
++type State = "Idle" | "Active"
++local Machine = {}
++function Machine.new()
++    local state: State = "Idle"
++    return {
++        getState = function(): State return state end,
++        toggle = function()
++            if state == "Idle" then
++                state = "Active"
++            else
++                state = "Idle"
++            end
++        end,
++    }
++end
++return Machine'''),
++    AdvancedLesson('communication', 'clarifying_ui', 'A developer asks for a better UI. How should you respond?',
++                   'Which screen should I improve, and what feels difficult to use? I can start with layout and readability once I know the target device.'),
++]
++
++
++def export_advanced_pool(path=None):
++    path = Path(path) if path else data_dir() / 'advanced_lessons.jsonl'
++    path.parent.mkdir(parents=True, exist_ok=True)
++    with path.open('w', encoding='utf-8') as out:
++        for lesson in ADVANCED_CURRICULUM:
++            row = asdict(lesson)
++            row.update(url='local://advanced_capabilities/' + lesson.topic,
++                       fetched_at=datetime.now(timezone.utc).isoformat(),
++                       digest=hashlib.sha256(lesson.target.encode('utf-8')).hexdigest())
++            if lesson.capability == 'luau_patterns':
++                row['code'] = lesson.target
++            out.write(json.dumps(row, ensure_ascii=False) + '\n')
++    return len(ADVANCED_CURRICULUM)
++
++
++if __name__ == '__main__':
++    print('Exported', export_advanced_pool(), 'advanced lessons.')
+--- a/training_gate.py
++++ b/training_gate.py
+@@ -0,0 +1,105 @@
++"""Stage a training round and publish only after the fixed evaluation gate."""
++from contextlib import contextmanager
++import os
++from pathlib import Path
++import shutil
++import tempfile
++
++from eval_suite import queue_weak_topics, run_eval_suite, should_rollback
++from model_registry import Models
++from nova_model import Transformer
++from storage import data_dir
++
++
++@contextmanager
++def isolated_data(path):
++    previous = os.environ.get('PROJECT_NOVA_HOME')
++    os.environ['PROJECT_NOVA_HOME'] = str(path)
++    try:
++        yield
++    finally:
++        if previous is None:
++            os.environ.pop('PROJECT_NOVA_HOME', None)
++        else:
++            os.environ['PROJECT_NOVA_HOME'] = previous
++
++
++def evaluate_model(model, tag, tokens, history):
++    return run_eval_suite(lambda prompt: model.generate('-- ' + prompt + '\n', tokens=tokens,
++                                                        temperature=.1).split('</file>')[0],
++                          tag, history_path=history)
++
++
++def gated_fit(args, root, checkpoint, refs, gens, mined, fit):
++    live = data_dir().resolve()
++    history = live / 'eval_history.jsonl'
++    registry = Models()
++    if args.backend == 'llm':
++        from llm import LocalLLM, available
++        baseline_model = LocalLLM.get(reload=True) if available() else None
++    else:
++        baseline_model = Transformer.load(checkpoint) if checkpoint.exists() else None
++    baseline = evaluate_model(baseline_model, 'pre_round_baseline', args.gate_tokens, history) if baseline_model else None
++    previous_id = (registry.snapshot(checkpoint) if checkpoint.exists() else '') if args.backend == 'byte' else registry.snapshot_adapter(live)
++    del baseline_model
++    with tempfile.TemporaryDirectory(prefix='nova_round_', dir=live) as folder:
++        stage = Path(folder)
++        staged_checkpoint = stage / 'nova.npz'
++        if args.backend == 'byte':
++            if checkpoint.exists():
++                shutil.copy2(checkpoint, staged_checkpoint)
++            fit(args, root, staged_checkpoint, refs, gens, mined)
++            candidate_model = Transformer.load(staged_checkpoint)
++            candidate = evaluate_model(candidate_model, 'round_candidate', args.gate_tokens, history)
++            del candidate_model
++            rollback, reason = should_rollback(candidate, baseline)
++            if not rollback:
++                checkpoint.parent.mkdir(parents=True, exist_ok=True)
++                # Copy beside the destination before replacing it, including on another volume.
++                fd, name = tempfile.mkstemp(dir=checkpoint.parent)
++                os.close(fd)
++                temp_path = Path(name)
++                try:
++                    shutil.copy2(staged_checkpoint, temp_path)
++                    os.replace(temp_path, checkpoint)
++                finally:
++                    temp_path.unlink(missing_ok=True)
++        else:
++            for name in ('llm_adapter', 'llm.json'):
++                src = live / name
++                if src.is_dir():
++                    shutil.copytree(src, stage / name)
++                elif src.exists():
++                    shutil.copy2(src, stage / name)
++            try:
++                with isolated_data(stage):
++                    fit(args, root, staged_checkpoint, refs, gens, mined)
++                    candidate_model = LocalLLM.get(reload=True)
++                    if candidate_model is None:
++                        raise RuntimeError('Candidate adapter could not be loaded.')
++                    candidate = evaluate_model(candidate_model, 'round_candidate', args.gate_tokens, history)
++                    del candidate_model
++                rollback, reason = should_rollback(candidate, baseline)
++                queue_weak_topics(candidate, live / 'reading_queue.json')
++                if not rollback:
++                    # Preserve the prior adapter in the model registry before publishing.
++                    old = stage / 'previous_adapter'
++                    old_config = (live / 'llm.json').read_bytes() if (live / 'llm.json').exists() else None
++                    if (live / 'llm_adapter').exists():
++                        (live / 'llm_adapter').rename(old)
++                    try:
++                        (stage / 'llm_adapter').rename(live / 'llm_adapter')
++                        os.replace(stage / 'llm.json', live / 'llm.json')
++                    except Exception:
++                        if (live / 'llm_adapter').exists():
++                            (live / 'llm_adapter').rename(stage / 'failed_adapter')
++                        if old.exists():
++                            old.rename(live / 'llm_adapter')
++                        if old_config is not None:
++                            (live / 'llm.json').write_bytes(old_config)
++                        raise
++            finally:
++                LocalLLM._cache = None
++    return {'rollback': rollback, 'reason': reason, 'baseline': baseline.overall_pass_rate if baseline else None,
++            'candidate': candidate.overall_pass_rate, 'previous_checkpoint': previous_id,
++            'weak_topics': queue_weak_topics(candidate, live / 'reading_queue.json'), 'failures': candidate.failures}
+--- a/learning_state.py
++++ b/learning_state.py
+@@ -0,0 +1,24 @@
++"""Small persistent state for bounded learning cycles."""
++import json
++from pathlib import Path
++from storage import data_dir
++
++
++def read_state(name, default):
++    path = data_dir() / name
++    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else default
++
++
++def write_state(name, value):
++    path = data_dir() / name
++    tmp = path.with_suffix('.tmp')
++    tmp.write_text(json.dumps(value, indent=2), encoding='utf-8')
++    tmp.replace(path)
++
++
++def quarantined_urls():
++    return set(read_state('learning_quarantine.json', []))
++
++
++def quarantine(urls):
++    write_state('learning_quarantine.json', sorted(quarantined_urls() | set(urls)))
+--- a/auto_learn.py
++++ b/auto_learn.py
+@@ -0,0 +1,155 @@
++"""Bounded Nova reading and optional training cycle. Run with --dry-run to preview."""
++import argparse
++import json
++from pathlib import Path
++import subprocess
++import sys
++from types import SimpleNamespace
++from urllib.error import HTTPError
++from urllib.parse import urlparse
++from urllib.request import urlopen
++from urllib.robotparser import RobotFileParser
++
++from eval_suite import load_history, weak_topics
++from learn_web import close_learning_loop, learn_from_text, load_web_pool
++from learning_state import quarantined_urls, quarantine, read_state, write_state
++from retriever_freshness import BM25Index, load_chunks
++from storage import data_dir
++
++# Exact, reviewed source URLs. The repository separates documentation and code licenses.
++BASE = 'https://raw.githubusercontent.com/Roblox/creator-docs/main/content/en-us/'
++SOURCES = {
++    BASE + 'scripting/scheduler.md': ('CC-BY-4.0; code MIT', ('luau_patterns', 'advanced_debugging')),
++    BASE + 'scripting/events/index.md': ('CC-BY-4.0; code MIT', ('advanced_debugging', 'luau_patterns')),
++    BASE + 'ui/buttons.md': ('CC-BY-4.0; code MIT', ('ui',)),
++}
++FALLBACK = ('luau_patterns', 'advanced_debugging', 'ui')
++AGENT = 'ProjectNovaLearning/1.0'
++
++
++class RobotsBudgetCrawler:
++    """Visit only manifest URLs, one hop from the local topic manifest."""
++    def __init__(self, max_pages):
++        self.remaining = max_pages
++        self.rules = {}
++
++    def fetch(self, url):
++        if url not in SOURCES or self.remaining <= 0:
++            raise ValueError('Source is outside the current reading budget.')
++        origin = urlparse(url).scheme + '://' + urlparse(url).netloc
++        if origin not in self.rules:
++            robots = RobotFileParser(origin + '/robots.txt')
++            try:
++                with urlopen(robots.url, timeout=12) as response:
++                    robots.parse(response.read(256_000).decode('utf-8', 'replace').splitlines())
++            except HTTPError as exc:
++                if exc.code != 404:
++                    raise
++                robots.allow_all = True
++            self.rules[origin] = robots
++        if not self.rules[origin].can_fetch(AGENT, url):
++            raise ValueError('Source does not permit this reader.')
++        self.remaining -= 1
++        from urllib.request import Request
++        with urlopen(Request(url, headers={'User-Agent': AGENT}), timeout=15) as response:
++            if response.geturl() != url:
++                raise ValueError('Source redirected outside the reviewed URL.')
++            raw = response.read(1_000_001)
++        if len(raw) > 1_000_000:
++            raise ValueError('Source exceeds the page size budget.')
++        return raw.decode('utf-8', 'replace')
++
++
++def plan(max_pages):
++    history = load_history()
++    topics = weak_topics(history[-1], .75) if history else list(FALLBACK)
++    blocked = quarantined_urls()
++    selected = [url for url, (license_name, tags) in SOURCES.items()
++                if url not in blocked and license_name == 'CC-BY-4.0; code MIT'
++                and set(tags).intersection(topics)]
++    return topics, selected[:max_pages]
++
++
++def worker(args):
++    state = read_state('auto_learn_state.json', {'consecutive_rollbacks': 0})
++    if state.get('consecutive_rollbacks', 0) >= 3:
++        return {'status': 'paused', 'reason': 'three consecutive rollbacks'}
++    topics, urls = plan(args.max_pages)
++    print(json.dumps({'phase': 'plan', 'topics': topics, 'urls': urls}), flush=True)
++    crawler = RobotsBudgetCrawler(args.max_pages)
++    fetched, errors = [], []
++    for url in urls:
++        try:
++            text = crawler.fetch(url)
++            result = learn_from_text(text, url, SOURCES[url][0], documented=True)
++            fetched.append(url)
++            print(json.dumps({'phase': 'read', 'url': url, **result}), flush=True)
++        except Exception as exc:
++            errors.append({'url': url, 'error': str(exc)})
++    from learn_web import load_web_pool
++    ranked = BM25Index(load_chunks()).search(' '.join(topics).replace('_', ' '), 50)
++    rank = {chunk.url: i for i, (_, chunk) in enumerate(ranked)}
++    lessons = [r for r in load_web_pool() if r.get('evidence_status') in ('documented', 'tested')
++               and r.get('url') not in quarantined_urls() and r.get('url') in fetched]
++    lessons.sort(key=lambda r: rank.get(r.get('url'), len(rank)))
++    if args.max_practice and lessons:
++        from nova_model import Transformer
++        checkpoint = data_dir() / 'nova.npz'
++        if checkpoint.exists():
++            model = Transformer.load(checkpoint)
++            close_learning_loop(lessons, lambda p: model.generate('-- ' + p + '\n', tokens=96, temperature=.1),
++                                limit=args.max_practice)
++            del model
++    gate = None
++    if args.train and lessons:
++        import self_train
++        options = SimpleNamespace(out=None, checkpoint=None, project=None, stop_file=None, rounds=1,
++            seed=0, pairs=24, eval=0, tokens=96, temperature=.1, passes=1, backend='byte',
++            steps=2, preset='small', batch=2, gate_tokens=64)
++        gate = self_train.run(options)
++        if gate and gate['rollback']:
++            quarantine(fetched)
++            state['consecutive_rollbacks'] = state.get('consecutive_rollbacks', 0) + 1
++        elif gate:
++            state['consecutive_rollbacks'] = 0
++    state['last_status'] = 'paused' if state.get('consecutive_rollbacks', 0) >= 3 else 'finished'
++    write_state('auto_learn_state.json', state)
++    return {'status': state['last_status'], 'fetched': len(fetched), 'lessons': len(lessons),
++            'gate': gate, 'errors': errors}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--max-pages', type=int, default=15, choices=range(1, 26), metavar='1..25')
++    parser.add_argument('--max-practice', type=int, default=20, choices=range(0, 21), metavar='0..20')
++    parser.add_argument('--timeout', type=int, default=900, choices=range(30, 3601), metavar='30..3600')
++    parser.add_argument('--train', action='store_true', help='Allow one gated byte-model training round')
++    parser.add_argument('--dry-run', action='store_true', help='Show the plan without fetching or training')
++    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
++    args = parser.parse_args()
++    if args.dry_run:
++        topics, urls = plan(args.max_pages)
++        print(json.dumps({'status': 'dry-run', 'topics': topics, 'urls': urls, 'train': args.train,
++                          'max_practice': args.max_practice}, indent=2))
++    elif args.worker:
++        print(json.dumps(worker(args)), flush=True)
++    else:
++        cmd = [sys.executable, str(Path(__file__).resolve()), '--worker', '--max-pages', str(args.max_pages),
++               '--max-practice', str(args.max_practice), '--timeout', str(args.timeout)]
++        if args.train:
++            cmd.append('--train')
++        try:
++            completed = subprocess.run(cmd, timeout=args.timeout, check=False, capture_output=True, text=True)
++        except subprocess.TimeoutExpired:
++            with (data_dir() / 'auto_learn.log').open('a', encoding='utf-8') as out:
++                out.write('Learning cycle stopped at the time limit.\n')
++            raise SystemExit('Learning cycle stopped at the time limit.')
++        output = completed.stdout + completed.stderr
++        with (data_dir() / 'auto_learn.log').open('a', encoding='utf-8') as out:
++            out.write(output + '\n')
++        print(output, end='')
++        raise SystemExit(completed.returncode)
++
++
++if __name__ == '__main__':
++    main()
+--- a/self_train.py
++++ b/self_train.py
+@@ -66,8 +66,11 @@
+     corpus.mkdir(parents=True)
+     for kind, items in groups:
+         for i, item in enumerate(items):
++            provenance = {k: item[k] for k in ('url', 'fetched_at', 'license', 'digest', 'evidence_status') if k in item}
+             (corpus / f"{kind}_{i:04d}.luau").write_text(
+-                "-- " + item["prompt"] + "\n" + item["code"], encoding="utf-8")
++                "-- " + item["prompt"] + "\n" +
++                ("-- provenance " + json.dumps(provenance, ensure_ascii=False) + "\n" if provenance else "") +
++                item["code"], encoding="utf-8")
+ 
+ 
+ def load_jsonl(path):
+@@ -87,7 +90,7 @@
+     write_corpus(root / "corpus", [("ref", refs), ("gen", gens), ("real", mined)])
+     if args.backend == "llm":
+         import finetune
+-        examples = [{"prompt": x["prompt"], "code": x["code"]} for x in refs + gens + mined]
++        examples = [dict(x) for x in refs + gens + mined]
+         finetune.train_adapter(examples, args.base, args.epochs, resume=True,
+                                device=args.device, stop_file=args.stop_file,
+                                report=lambda x: print(json.dumps(x), flush=True))
+@@ -97,11 +100,27 @@
+ 
+ 
+ def run(args):
++    from learn_web import load_web_pool
++    from training_gate import gated_fit
++    from eval_suite import score_snippet, LuauTestCase
+     root = Path(args.out) if args.out else data_root() / "selftrain"
+     root.mkdir(parents=True, exist_ok=True)
+     checkpoint = Path(args.checkpoint) if args.checkpoint else data_root() / "nova.npz"
+     real = mine_project(args.project) if args.project else []
+     accepted = load_jsonl(root / "accepted.jsonl")
++    last_gate = None
++    web = []
++    pool = load_web_pool()
++    pool += [r for r in load_web_pool(data_root() / 'advanced_lessons.jsonl')
++             if r.get('capability') == 'luau_patterns' and r.get('code')]
++    for item in pool:
++        if item.get('evidence_status') not in ('documented', 'tested'):
++            continue
++        if not item.get('prompt') or not item.get('code') or not item.get('license') or item['license'] == 'unknown':
++            continue
++        case = LuauTestCase('pool', 'pool', item['prompt'], ())
++        if score_snippet(item['code'], case)[0]:
++            web.append(dict(item))
+     print(json.dumps({"phase": "setup", "real_examples": len(real), "accepted": len(accepted)}), flush=True)
+     for rnd in range(1, args.rounds + 1):
+         if args.stop_file and Path(args.stop_file).exists():
+@@ -126,13 +145,25 @@
+             metrics.update(stats, strict_rate=round(stats["strict"] / max(1, stats["n"]), 3),
+                            verified_rate=round(stats["verified"] / max(1, stats["n"]), 3),
+                            accepted_total=len(accepted))
+-        gens = accepted[-max(0, len(refs) // 3):]          # verified self-output stays a minority
++        limit = len(refs) // 3
++        gens = accepted[-limit:] if limit else []
++        web_sample = rng.sample(web, min(len(web), limit))
+         mined = rng.sample(real, min(len(real), max(0, len(refs) // 2)))
+         print(json.dumps({"phase": "round", **metrics, "gen": len(gens), "real": len(mined)}), flush=True)
+-        fit(args, root, checkpoint, refs, gens, mined)
++        gate = gated_fit(args, root, checkpoint, refs + web_sample, gens, mined, fit)
++        if gate['rollback'] and web_sample:
++            from learning_state import quarantine
++            quarantine([r['url'] for r in web_sample if r.get('url')])
++        last_gate = gate
++        metrics['gate'] = gate
++        metrics['web_examples'] = len(web_sample)
++        print(json.dumps({'phase': 'gate', **gate}), flush=True)
+         del model
+         with (root / "log.jsonl").open("a", encoding="utf-8") as f:
+             f.write(json.dumps(metrics) + "\n")
++        if gate['rollback']:
++            break
++    return last_gate
+ 
+ 
+ if __name__ == "__main__":
+@@ -157,4 +188,5 @@
+     p.add_argument("--out")
+     p.add_argument("--seed", type=int, default=0)
+     p.add_argument("--stop-file")
++    p.add_argument('--gate-tokens', type=int, default=96, help='Maximum generated tokens per evaluation case')
+     run(p.parse_args())
+--- a/model_registry.py
++++ b/model_registry.py
+@@ -7,6 +7,33 @@
+ from storage import data_dir
+ 
+ class Models:
++    def snapshot_adapter(self, data_folder):
++        """Retain the previous local adapter and its configuration as one archive."""
++        from zipfile import ZipFile, ZIP_DEFLATED
++        root = Path(data_folder)
++        adapter = root / 'llm_adapter'
++        config = root / 'llm.json'
++        if not adapter.is_dir() or not config.is_file():
++            return ''
++        import tempfile
++        import hashlib
++        fd, name = tempfile.mkstemp(dir=self.folder, suffix='.tmp')
++        import os
++        os.close(fd)
++        temp = Path(name)
++        try:
++            with ZipFile(temp, 'w', ZIP_DEFLATED) as archive:
++                archive.write(config, 'llm.json')
++                for item in sorted(adapter.rglob('*')):
++                    if item.is_file():
++                        archive.write(item, item.relative_to(root).as_posix())
++            digest = hashlib.sha256(temp.read_bytes()).hexdigest()
++            destination = self.folder / ('adapter_' + digest + '.zip')
++            os.replace(temp, destination)
++            return digest
++        finally:
++            temp.unlink(missing_ok=True)
++
+     def __init__(self, folder=None):
+         self.folder = Path(folder) if folder else data_dir() / "models"
+         self.folder.mkdir(parents=True, exist_ok=True)
+--- a/resources.py
++++ b/resources.py
+@@ -179,17 +179,27 @@
+         return rows
+ 
+     def search(self, query, limit=5):
+-        terms = set(re.findall(r"[a-z0-9_]{3,}", query.lower()))
+-        ranked = []
++        from retriever_freshness import BM25Index, RetrievableChunk, infer_source_tier, is_possibly_stale_release_note, load_chunks
++        chunks = load_chunks()
++        rows = {}
+         for row in self.list(True):
+             if not row.get("body"):
+                 continue
+-            title = (row["title"] + " " + row["topic"]).lower()
+-            body = row["body"].lower()
+-            score = sum(6 * (t in title) + min(3, body.count(t)) for t in terms)
+-            if score:
+-                ranked.append((score, row))
+-        return [r for _, r in sorted(ranked, key=lambda x: -x[0])[:limit]]
++            key = 'registry:' + row['url']
++            chunks.append(RetrievableChunk(key, row['title'] + ' ' + row['topic'], row['body'], row['url'],
++                source_tier=infer_source_tier(row['url']),
++                stale_warning=is_possibly_stale_release_note(row['title'], row['body'])))
++            rows[key] = row
++        result = []
++        for score, chunk in BM25Index(chunks).search(query, limit):
++            row = dict(rows.get(chunk.chunk_id, {'title': chunk.heading, 'url': chunk.url,
++                'topic': chunk.heading, 'body': chunk.text}))
++            row['stale_warning'] = chunk.stale_warning
++            row['source_tier'] = chunk.source_tier
++            if chunk.stale_warning:
++                row['body'] = '[Possibly stale release notes]\n' + row['body']
++            result.append(row)
++        return result
+ 
+     def record(self, topic, source, finding, version, status, project):
+         if status not in ("unverified", "documented", "tested"):
+--- a/schedule_learning.ps1
++++ b/schedule_learning.ps1
+@@ -0,0 +1,20 @@
++param(
++    [string]$Python = (Join-Path $PSScriptRoot '.venv\Scripts\python.exe'),
++    [switch]$Remove
++)
++$ErrorActionPreference = 'Stop'
++$TaskName = 'Project Nova Bounded Learning'
++if ($Remove) {
++    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
++    exit
++}
++if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
++    throw "Python was not found at $Python"
++}
++$Python = (Resolve-Path -LiteralPath $Python).Path
++$Script = Join-Path $PSScriptRoot 'auto_learn.py'
++$Action = New-ScheduledTaskAction -Execute $Python -Argument "`"$Script`" --train --max-pages 15 --max-practice 2 --timeout 900" -WorkingDirectory $PSScriptRoot
++$Trigger = New-ScheduledTaskTrigger -Daily -At '03:00'
++$Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 20) -MultipleInstances IgnoreNew
++Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description 'Bounded Nova reading and gated byte-model training' -Force | Out-Null
++Write-Output "Scheduled $TaskName daily at 03:00."
+--- a/BOUNDED_LEARNING.md
++++ b/BOUNDED_LEARNING.md
+@@ -0,0 +1,11 @@
++# Bounded learning
++
++Preview with `python auto_learn.py --dry-run --train`.
++Run a reading-only cycle with `python auto_learn.py --max-pages 3 --max-practice 2`.
++Add `--train` for one two-step byte-model candidate. The candidate is evaluated against the existing checkpoint before promotion. A zero-pass evaluation or a regression rejects it. The previous checkpoint remains active. The suite checks static properties and token presence, so it cannot establish Roblox runtime correctness.
++
++The source manifest contains three Roblox Creator Docs pages. Documentation is attributed under CC BY 4.0 and code under the repository's separate code license. Source URLs, timestamps, licenses, digests and evidence status are retained. See [documentation license](https://github.com/Roblox/creator-docs/blob/main/LICENSE) and [code license](https://github.com/Roblox/creator-docs/blob/main/LICENSE-CODE). Review individual source notices before adding new sources.
++
++Practice output remains unverified until an independent runtime test exists. The runner does not execute fetched Luau. BM25 retrieval can use cached chunks even when no candidate is promoted. Rollbacks quarantine the sampled source URLs for training and queue weak topics. Three consecutive automated rollbacks pause the runner. Review `data/learning_quarantine.json` and `data/auto_learn_state.json` before manually clearing the pause. Quarantined sources remain available as attributed reference text and are excluded from training and further fetching.
++
++On Windows, run `powershell -File schedule_learning.ps1` to schedule a daily 03:00 cycle. Use `-Remove` to remove the task. The scheduled cycle has a 15-minute process timeout and uses at most two practice prompts. Keep Nova idle during training.
+--- a/tests/test_learning_cycle.py
++++ b/tests/test_learning_cycle.py
+@@ -0,0 +1,84 @@
++import json
++import os
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++import auto_learn
++from eval_suite import EvalReport, LuauTestCase, run_eval_suite, should_rollback, weak_topics
++from learn_web import learn_from_text, load_web_pool, verify_luau_snippet
++from learning_state import quarantine
++from retriever_freshness import BM25Index, RetrievableChunk, is_possibly_stale_release_note, load_chunks
++
++
++class LearningCycleTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory()
++        self.env = patch.dict(os.environ, {'PROJECT_NOVA_HOME': self.temp.name})
++        self.env.start()
++        self.addCleanup(self.env.stop)
++        self.addCleanup(self.temp.cleanup)
++
++    def test_checker_and_digest_and_provenance(self):
++        text = '# Example\nA module.\n```luau\n--!strict\nlocal M = {}\nfunction M.new()\n    return {}\nend\nreturn M\n```'
++        result = learn_from_text(text, 'local://example', 'local-authored', documented=True)
++        self.assertEqual(result['saved_lessons'], 1)
++        self.assertEqual(learn_from_text(text, 'local://example')['status'], 'unchanged')
++        row = load_web_pool()[0]
++        for field in ('url', 'fetched_at', 'license', 'digest', 'evidence_status'):
++            self.assertTrue(row[field])
++        self.assertFalse(verify_luau_snippet('function broken()')[0])
++        quarantine(['local://example'])
++        self.assertEqual(load_web_pool(), [])
++        self.assertEqual(len(load_chunks()), 1)
++
++    def test_ranking_and_staleness(self):
++        docs = RetrievableChunk('1', 'UI buttons', 'buttons', 'https://create.roblox.com/docs')
++        forum = RetrievableChunk('2', 'UI buttons', 'buttons', 'https://devforum.roblox.com/t/example')
++        self.assertEqual(BM25Index([forum, docs]).search('buttons')[0][1].chunk_id, '1')
++        self.assertTrue(is_possibly_stale_release_note('2019 release notes', ''))
++
++    def test_eval_gate_and_gaps(self):
++        case = LuauTestCase('x', 'ui', 'prompt', ('function',))
++        good = run_eval_suite(lambda _: 'local function f()\n local x = 1\n return x\nend', 'good', [case])
++        bad = run_eval_suite(lambda _: '', 'bad', [case])
++        self.assertTrue(should_rollback(bad, good)[0])
++        self.assertTrue(should_rollback(bad, bad)[0])
++        self.assertEqual(weak_topics(bad), ['ui'])
++
++    def test_dry_plan_is_bounded(self):
++        topics, urls = auto_learn.plan(1)
++        self.assertTrue(topics)
++        self.assertLessEqual(len(urls), 1)
++        quarantine(urls)
++        self.assertTrue(set(urls).isdisjoint(auto_learn.plan(25)[1]))
++
++    def test_paused_worker_does_not_fetch(self):
++        from learning_state import write_state
++        write_state('auto_learn_state.json', {'consecutive_rollbacks': 3})
++        with patch.object(auto_learn.RobotsBudgetCrawler, 'fetch') as fetch:
++            self.assertEqual(auto_learn.worker(type('Args', (), {})())['status'], 'paused')
++            fetch.assert_not_called()
++
++    def test_candidate_rollback_keeps_live_checkpoint(self):
++        from types import SimpleNamespace
++        import training_gate
++        root = Path(self.temp.name)
++        checkpoint = root / 'nova.npz'
++        checkpoint.write_bytes(b'previous')
++        baseline = EvalReport('base', 'now', 1., {'ui': 1.})
++        candidate = EvalReport('candidate', 'now', 0., {'ui': 0.})
++        def fit(args, folder, dest, refs, gens, mined):
++            dest.write_bytes(b'candidate')
++        with patch.object(training_gate.Transformer, 'load', return_value=object()), \
++             patch.object(training_gate, 'evaluate_model', side_effect=[baseline, candidate]):
++            result = training_gate.gated_fit(SimpleNamespace(backend='byte', gate_tokens=8), root,
++                                             checkpoint, [], [], [], fit)
++        self.assertTrue(result['rollback'])
++        self.assertEqual(checkpoint.read_bytes(), b'previous')
++        self.assertTrue((root / 'reading_queue.json').exists())
++
++
++if __name__ == '__main__':
++    unittest.main()
+--- a/auto_learn.py
++++ b/auto_learn.py
+@@ -22,6 +22,11 @@
+     BASE + 'scripting/scheduler.md': ('CC-BY-4.0; code MIT', ('luau_patterns', 'advanced_debugging')),
+     BASE + 'scripting/events/index.md': ('CC-BY-4.0; code MIT', ('advanced_debugging', 'luau_patterns')),
+     BASE + 'ui/buttons.md': ('CC-BY-4.0; code MIT', ('ui',)),
++    BASE + 'scripting/attributes.md': ('CC-BY-4.0; code MIT', ('luau_patterns', 'advanced_debugging')),
++    BASE + 'scripting/locations.md': ('CC-BY-4.0; code MIT', ('luau_patterns', 'advanced_debugging')),
++    BASE + 'ui/size-modifiers.md': ('CC-BY-4.0; code MIT', ('ui',)),
++    BASE + 'animation/events.md': ('CC-BY-4.0; code MIT', ('animation',)),
++    BASE + 'effects/particle-emitters.md': ('CC-BY-4.0; code MIT', ('vfx',)),
+ }
+ FALLBACK = ('luau_patterns', 'advanced_debugging', 'ui')
+ AGENT = 'ProjectNovaLearning/1.0'
+--- a/BOUNDED_LEARNING.md
++++ b/BOUNDED_LEARNING.md
+@@ -4,7 +4,7 @@
+ Run a reading-only cycle with `python auto_learn.py --max-pages 3 --max-practice 2`.
+ Add `--train` for one two-step byte-model candidate. The candidate is evaluated against the existing checkpoint before promotion. A zero-pass evaluation or a regression rejects it. The previous checkpoint remains active. The suite checks static properties and token presence, so it cannot establish Roblox runtime correctness.
+ 
+-The source manifest contains three Roblox Creator Docs pages. Documentation is attributed under CC BY 4.0 and code under the repository's separate code license. Source URLs, timestamps, licenses, digests and evidence status are retained. See [documentation license](https://github.com/Roblox/creator-docs/blob/main/LICENSE) and [code license](https://github.com/Roblox/creator-docs/blob/main/LICENSE-CODE). Review individual source notices before adding new sources.
++The source manifest contains eight Roblox Creator Docs pages. Documentation is attributed under CC BY 4.0 and code under the repository's separate code license. Source URLs, timestamps, licenses, digests and evidence status are retained. See [documentation license](https://github.com/Roblox/creator-docs/blob/main/LICENSE) and [code license](https://github.com/Roblox/creator-docs/blob/main/LICENSE-CODE). Review individual source notices before adding new sources.
+ 
+ Practice output remains unverified until an independent runtime test exists. The runner does not execute fetched Luau. BM25 retrieval can use cached chunks even when no candidate is promoted. Rollbacks quarantine the sampled source URLs for training and queue weak topics. Three consecutive automated rollbacks pause the runner. Review `data/learning_quarantine.json` and `data/auto_learn_state.json` before manually clearing the pause. Quarantined sources remain available as attributed reference text and are excluded from training and further fetching.
+ 
